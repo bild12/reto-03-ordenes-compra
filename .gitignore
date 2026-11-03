@@ -3,6 +3,7 @@ out/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 *.log
 .DS_Store
 
