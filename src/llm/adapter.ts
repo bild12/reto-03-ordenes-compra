@@ -21,7 +21,8 @@ export type RespuestaModelo = {
 export interface ProveedorLLM {
   readonly nombre: string
   readonly modelo: string
-  enviar(mensajes: Mensaje[], herramientas: DefinicionHerramienta[]): Promise<RespuestaModelo>
+  /** `senal`: se aborta cuando el cliente HTTP se desconecta; la llamada en curso debe cancelarse. */
+  enviar(mensajes: Mensaje[], herramientas: DefinicionHerramienta[], senal?: AbortSignal): Promise<RespuestaModelo>
 }
 
 /** Error del proveedor con mensaje apto para mostrar en el chat (sin trazas ni claves). */

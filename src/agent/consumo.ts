@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { claveArchivo, enSeriePorClave } from "../concurrencia.ts"
 
 type Estado = { dia: string; tokens: number }
 
@@ -35,9 +36,13 @@ export class ConsumoDiario {
   }
 
   async sumar(tokens: number): Promise<void> {
+    // La suma en memoria es síncrona (atómica en el event loop). La escritura se serializa y serializa
+    // el estado vigente al momento de escribir: dos sumas simultáneas nunca dejan en disco el valor menor.
     this.vigente().tokens += tokens
-    await mkdir(join(this.archivo, ".."), { recursive: true })
-    await writeFile(this.archivo, JSON.stringify(this.estado), "utf8")
+    await enSeriePorClave(claveArchivo(this.archivo), async () => {
+      await mkdir(join(this.archivo, ".."), { recursive: true })
+      await writeFile(this.archivo, JSON.stringify(this.estado), "utf8")
+    })
   }
 
   get tokens(): number {

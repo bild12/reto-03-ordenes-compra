@@ -7,6 +7,7 @@ import { z } from "zod/v4"
 import { ejecutarTurno } from "./agent/ciclo.ts"
 import { ConsumoDiario } from "./agent/consumo.ts"
 import { AlmacenSesiones, PATRON_SESION } from "./agent/sesiones.ts"
+import { LimiteConcurrencia } from "./concurrencia.ts"
 import { config } from "./config.ts"
 import { ErrorProveedor, type ProveedorLLM } from "./llm/adapter.ts"
 import { crearProveedor } from "./llm/index.ts"
@@ -32,6 +33,8 @@ const CuerpoChat = z.object({
 // Tope global diario de tokens (persistido en out/): abrir sesiones nuevas o reiniciar el servidor
 // no permite saltarse el control de costo.
 const consumoDiario = new ConsumoDiario(directorio, config.maxTokensDia)
+// Cupo global de turnos en curso: acota el exceso posible del tope diario y la carga al proveedor.
+const turnos = new LimiteConcurrencia(config.maxTurnosSimultaneos)
 
 function claveValida(recibida: string | undefined): boolean {
   const a = Buffer.from(recibida ?? "")
@@ -59,21 +62,32 @@ app.post("/api/chat", async (c) => {
   if (consumoDiario.alcanzado()) return c.json({ ok: false, error: "se alcanzó el tope diario de uso del modelo configurado para este servicio; intenta mañana" }, 429)
   const sessionId = cuerpo.data.sessionId ?? crypto.randomUUID()
   const sesion = await sesiones.obtener(sessionId)
+  // Desde aquí hasta `ocupada = true` no hay await: verificar y reservar (sesión y cupo global) es atómico.
   if (sesion.ocupada) return c.json({ ok: false, error: "la sesión está procesando otro mensaje" }, 409)
+  if (!turnos.entrar()) {
+    c.header("Retry-After", "5")
+    return c.json({ ok: false, error: "el servicio está atendiendo el máximo de turnos simultáneos; reintenta en unos segundos" }, 503)
+  }
   sesion.ocupada = true
   try {
     const turno = await ejecutarTurno(sesion, cuerpo.data.message, llm, {
       directorio,
       maxIteraciones: config.maxIteraciones,
       maxTokensSesion: config.maxTokensSesion,
+      // El tope diario se descuenta por cada llamada al modelo dentro del turno, no al final.
+      presupuesto: consumoDiario,
+      // Si el cliente se desconecta, el turno se corta y libera la sesión en lugar de seguir gastando.
+      senal: c.req.raw.signal,
     }, cuerpo.data.confirmar)
-    await consumoDiario.sumar(turno.uso.tokens_turno).catch(() => undefined)
     return c.json({ ok: true, sessionId, ...turno })
   } catch {
     return c.json({ ok: true, sessionId, reply: "⚠️ Ocurrió un error interno procesando el turno. La sesión sigue activa.", toolCalls: [], needsConfirmation: false, pendientes: sesion.pendientes, confirmados: [] })
   } finally {
-    sesion.ocupada = false
+    // Se persiste ANTES de liberar: un turno nuevo de la misma sesión no puede empezar (ni guardar)
+    // mientras la escritura del anterior sigue en curso.
     await sesiones.guardar(sesion).catch(() => undefined)
+    sesion.ocupada = false
+    turnos.salir()
   }
 })
 
