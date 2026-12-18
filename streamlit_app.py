@@ -11,6 +11,8 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 BACKEND_PORT = int(os.environ.get("BACKEND_PORT", "3001"))
 BACKEND_URL = f"http://127.0.0.1:{BACKEND_PORT}"
+# Lectura máxima de un turno. Debe cubrir varias llamadas al modelo: si el cliente corta, el servidor cancela el turno.
+TIMEOUT_TURNO_S = int(os.environ.get("TIMEOUT_TURNO_S", "600"))
 
 st.set_page_config(
     page_title="Agente de Órdenes de Compra · SAP",
@@ -133,20 +135,63 @@ if salud.get("requiere_clave_acceso"):
     )
 
 
+def _cabeceras() -> dict:
+    headers = {"content-type": "application/json"}
+    if st.session_state.clave_acceso:
+        headers["x-access-key"] = st.session_state.clave_acceso
+    return headers
+
+
+def sincronizar_desde_servidor() -> bool:
+    """El servidor es la fuente de verdad de la conversación. Tras un timeout, un 409 o una ejecución
+    interrumpida, la copia local puede haber perdido la respuesta (y los pendientes de confirmación):
+    se reconstruye desde GET /api/sessions/:id."""
+    try:
+        res = requests.get(
+            f"{url_base}/api/sessions/{st.session_state.session_id}", headers=_cabeceras(), timeout=10
+        )
+        if res.status_code != 200:
+            return False
+        sesion = res.json()
+    except Exception:
+        return False
+    historial = sesion.get("historial") or []
+    st.session_state.mensajes = [
+        {"rol": h.get("rol"), "texto": h.get("texto", ""), "toolCalls": h.get("toolCalls") or []} for h in historial
+    ]
+    st.session_state.pendientes = sesion.get("pendientes") or []
+    ultimo = historial[-1] if historial else {}
+    st.session_state.needs_confirmation = bool(ultimo.get("rol") == "asistente" and ultimo.get("needsConfirmation"))
+    if ultimo.get("rol") == "usuario":
+        st.session_state.mensajes.append(
+            {"rol": "asistente", "texto": "⏳ El turno anterior sigue en curso en el servidor. Espera unos segundos y vuelve a enviar.", "toolCalls": []}
+        )
+    return True
+
+
 def enviar_turno(texto: str, confirmar: list[str] | None = None) -> None:
     st.session_state.mensajes.append({"rol": "usuario", "texto": texto})
     st.session_state.needs_confirmation = False
     payload: dict = {"sessionId": st.session_state.session_id, "message": texto}
     if confirmar:
         payload["confirmar"] = confirmar
-    headers = {"content-type": "application/json"}
-    if st.session_state.clave_acceso:
-        headers["x-access-key"] = st.session_state.clave_acceso
+    # Marca de turno en curso: si un clic de Streamlit interrumpe esta ejecución antes de guardar la
+    # respuesta, la siguiente ejecución lo detecta y se resincroniza con el servidor.
+    st.session_state.turno_en_curso = True
     with st.spinner("El agente está trabajando…"):
         try:
-            res = requests.post(f"{url_base}/api/chat", json=payload, headers=headers, timeout=90)
+            # Lectura larga: un turno puede encadenar varias llamadas al modelo. Si el cliente corta antes,
+            # el servidor cancela el turno; la UI se resincroniza y muestra lo que alcanzó a hacer.
+            res = requests.post(
+                f"{url_base}/api/chat", json=payload, headers=_cabeceras(), timeout=(5, TIMEOUT_TURNO_S)
+            )
             datos = res.json()
-            if not datos.get("ok"):
+            if res.status_code in (409, 503) or (not datos.get("ok") and res.status_code >= 500):
+                # 409: la sesión procesa otro mensaje; 503: cupo de turnos lleno. Se muestra la verdad del servidor.
+                error = datos.get("error", "Error desconocido")
+                sincronizar_desde_servidor()
+                st.session_state.mensajes.append({"rol": "asistente", "texto": f"⚠️ {error}", "toolCalls": []})
+            elif not datos.get("ok"):
                 st.session_state.mensajes.append(
                     {"rol": "asistente", "texto": f"⚠️ {datos.get('error', 'Error desconocido')}", "toolCalls": []}
                 )
@@ -160,11 +205,23 @@ def enviar_turno(texto: str, confirmar: list[str] | None = None) -> None:
                 )
                 st.session_state.needs_confirmation = bool(datos.get("needsConfirmation"))
                 st.session_state.pendientes = datos.get("pendientes", [])
+        except requests.exceptions.ReadTimeout:
+            sincronizar_desde_servidor()
+            st.session_state.mensajes.append(
+                {"rol": "asistente", "texto": "⚠️ El turno tardó demasiado y se canceló. Arriba está lo que el servidor alcanzó a registrar.", "toolCalls": []}
+            )
         except Exception as exc:
             st.session_state.mensajes.append(
                 {"rol": "asistente", "texto": f"⚠️ Error de conexión con el servidor: {exc}", "toolCalls": []}
             )
+    # Sin `finally` a propósito: la interrupción de Streamlit (BaseException) debe dejar la marca puesta.
+    st.session_state.turno_en_curso = False
 
+
+if st.session_state.get("turno_en_curso"):
+    # La ejecución anterior se interrumpió con una petición en vuelo: la respuesta pudo perderse localmente.
+    st.session_state.turno_en_curso = False
+    sincronizar_desde_servidor()
 
 if not st.session_state.mensajes:
     st.markdown("**Sugerencias rápidas:**")

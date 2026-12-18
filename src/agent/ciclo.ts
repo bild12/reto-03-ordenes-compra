@@ -20,7 +20,15 @@ export type RespuestaTurno = {
   uso: { tokens_turno: number; tokens_sesion: number; entrada: number; salida: number; cache_leido: number }
 }
 
-export type OpcionesCiclo = { directorio: string; maxIteraciones: number; maxTokensSesion: number }
+/** Tope global compartido entre sesiones. Se consulta antes de cada llamada al modelo y se suma tras
+ *  cada respuesta (no al final del turno): turnos simultáneos no pueden pasar todos el control y gastar
+ *  después. El exceso máximo queda acotado a una llamada por turno en curso. */
+export type Presupuesto = { alcanzado(): boolean; sumar(tokens: number): Promise<void> }
+
+/** `senal`: se aborta si el cliente se desconecta. El turno se corta antes de la siguiente llamada al
+ *  modelo (y la llamada en curso se cancela), así no gasta tokens para nadie ni deja la sesión ocupada.
+ *  Una herramienta ya iniciada termina completa: oc_crear nunca queda a medias. */
+export type OpcionesCiclo = { directorio: string; maxIteraciones: number; maxTokensSesion: number; presupuesto?: Presupuesto; senal?: AbortSignal }
 
 /** Comportamiento (agent/prompt.md) + conocimiento (src/knowledge/ordenes-compra.md). */
 export function promptSistema(directorio: string): string {
@@ -107,13 +115,22 @@ export async function ejecutarTurno(
   const sistema: Mensaje = { rol: "sistema", texto: promptSistema(opciones.directorio) }
 
   for (let iteracion = 1; iteracion <= opciones.maxIteraciones; iteracion++) {
+    if (opciones.senal?.aborted) {
+      const avance = visibles.map((v) => `${v.nombre} → ${v.resumen}`).join("; ")
+      return cerrar(`Turno cancelado: el cliente se desconectó.${avance ? ` Avance hasta ahora: ${avance}.` : ""} Puedes retomarlo con un mensaje nuevo.`)
+    }
+    if (opciones.presupuesto?.alcanzado()) {
+      const avance = visibles.map((v) => `${v.nombre} → ${v.resumen}`).join("; ")
+      return cerrar(`Se alcanzó el tope diario de uso del modelo configurado para este servicio; intenta mañana.${avance ? ` Avance hasta ahora: ${avance}.` : ""}`)
+    }
     let respuesta
     try {
-      respuesta = await llm.enviar([sistema, ...sesion.mensajes], herramientas)
+      respuesta = await llm.enviar([sistema, ...sesion.mensajes], herramientas, opciones.senal)
     } catch (error) {
       const mensaje = error instanceof ErrorProveedor ? error.message : "Ocurrió un error inesperado con el modelo."
       return cerrar(`⚠️ ${mensaje} La sesión sigue activa: puedes repetir tu mensaje.`)
     }
+    await opciones.presupuesto?.sumar(respuesta.uso.entrada + respuesta.uso.salida).catch(() => undefined)
     tokensTurno += respuesta.uso.entrada + respuesta.uso.salida
     desglose.entrada += respuesta.uso.entrada
     desglose.salida += respuesta.uso.salida

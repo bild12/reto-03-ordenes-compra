@@ -40,6 +40,7 @@ En Windows (PowerShell): `Copy-Item .env.example .env` y luego `bun install; bun
 | `MAX_TOKENS_POR_SESION` | No | Tope de tokens por sesión (200000). |
 | `MAX_TOKENS_POR_DIA` | No | Tope global diario para todas las sesiones (3000000). |
 | `LLM_TIMEOUT_MS` | No | Timeout de cada llamada al modelo (60000). |
+| `MAX_TURNOS_SIMULTANEOS` | No | Turnos en curso a la vez en todo el servidor (10). Si se excede, `/api/chat` responde `503` con `Retry-After`. Acota el exceso posible del tope diario. |
 | `ACCESS_KEY` | No | Si se define, el chat exige esta clave (cabecera `x-access-key`). En el despliegue de demo vale `periferia-reto03-demo` (ver `render.yaml`); en local puede quedar vacía. |
 | `PORT` | No | Puerto HTTP (3000). |
 
@@ -47,9 +48,11 @@ En Windows (PowerShell): `Copy-Item .env.example .env` y luego `bun install; bun
 
 ```bash
 bun run demo.ts      # 6 casos + idempotencia + confirmación + integridad, verificado contra O1–O4
-bun test             # 52 pruebas: ciclo del agente, confirmación, controles, normalizadores, Excel, consumo, módulo
+bun test             # 65 pruebas: ciclo del agente, confirmación, controles, normalizadores, Excel, consumo, concurrencia, módulo
 bun run verificar    # tipos + pruebas + demo
 ```
+
+> **Un solo proceso por carpeta `out/`.** Los candados de concurrencia (creación de OC, sesiones, bitácoras) son de proceso. No corras `demo.ts`/`bun run verificar` con el servidor levantado sobre el mismo directorio: la demo borra `out/`. Varias instancias exigen un almacén compartido con unicidad por `solicitud_id` (ver SOLUCION.md, R5).
 
 `demo.ts` no necesita clave, limpia `out/` al inicio y termina con `RESULTADO: todos los casos cumplen el PRD ✔`, o con la lista de diferencias y código de salida 1.
 
@@ -57,7 +60,7 @@ bun run verificar    # tipos + pruebas + demo
 
 | Método | Ruta | Cuerpo / respuesta |
 |---|---|---|
-| `POST` | `/api/chat` | `{ sessionId?, message, confirmar? }` → `{ ok, sessionId, reply, toolCalls[], needsConfirmation, pendientes[], confirmados[], uso }`. `confirmar` es la confirmación estructurada por caso que envía el botón del front. |
+| `POST` | `/api/chat` | `{ sessionId?, message, confirmar? }` → `{ ok, sessionId, reply, toolCalls[], needsConfirmation, pendientes[], confirmados[], uso }`. `409` si la sesión ya procesa otro mensaje; `503` si se alcanzó `MAX_TURNOS_SIMULTANEOS`; `429` con el tope diario. Si el cliente se desconecta, el turno se cancela. `confirmar` es la confirmación estructurada por caso que envía el botón del front. |
 | `GET` | `/api/sessions/:id` | Historial completo, casos pendientes de confirmación y tokens consumidos |
 | `GET` | `/api/health` | `{ ok, provider, model, requiere_clave_acceso }`, sin exponer claves |
 | `GET` | `/` | Front de chat |
