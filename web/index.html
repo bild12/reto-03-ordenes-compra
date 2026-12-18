@@ -164,6 +164,7 @@
       c.innerHTML = "<div><strong>⏸️ El agente espera tu confirmación</strong><br><span>Pendiente: " + escapar(pendientes.join(", ")) + ". Nada se crea sin tu confirmación explícita, caso por caso.</span></div>" +
         '<div class="acciones">' + botones + '<button class="btn sec" type="button" data-no="1">No crear</button></div>'
       c.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+        if (enviando) return
         c.remove()
         if (b.dataset.caso) enviarMensaje("Confirmo " + b.dataset.caso + ", créala.", [b.dataset.caso])
         else enviarMensaje("No, todavía no la crees.")
@@ -182,8 +183,13 @@
   function bajar() { window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" }) }
   function ocupado(si) { enviar.disabled = si; entrada.disabled = si; pensando.classList.toggle("on", si) }
 
+  // Una sola operación a la vez (envío o carga de historial): evita doble envío desde chips, botones
+  // de confirmación o Enter, y que el historial se pinte después de un mensaje nuevo.
+  let enviando = false
+
   async function enviarMensaje(texto, confirmar) {
-    texto = (texto || "").trim(); if (!texto) return
+    texto = (texto || "").trim(); if (!texto || enviando) return
+    enviando = true
     $("sugerencias")?.remove()
     document.querySelectorAll(".confirm").forEach((c) => c.remove())
     agregarUsuario(texto); entrada.value = ""; ocupado(true)
@@ -194,12 +200,15 @@
       if (!r.ok) { agregarError(r.error || "Error desconocido"); return }
       agregarBot(r)
     } catch { agregarError("No hay conexión con el servidor. Revisa que esté activo y reintenta.") }
-    finally { ocupado(false); entrada.focus() }
+    finally { enviando = false; ocupado(false); entrada.focus() }
   }
 
   function pedirClave() { const k = prompt("Clave de acceso del link (ver README):", ""); if (k !== null) { claveAcceso = k.trim(); almacen.set("oc-access-key", claveAcceso) } }
 
   async function cargarHistorial() {
+    // Si el usuario ya envió un mensaje, no se pinta el historial encima de esa conversación en curso.
+    if (enviando) return
+    enviando = true; ocupado(true)
     try {
       const res = await fetch("/api/sessions/" + encodeURIComponent(sessionId), { headers: { "x-access-key": claveAcceso } })
       if (!res.ok) return
@@ -208,6 +217,7 @@
       $("sugerencias")?.remove()
       s.historial.forEach((h, idx) => h.rol === "usuario" ? agregarUsuario(h.texto) : agregarBot({ reply: h.texto, toolCalls: h.toolCalls, needsConfirmation: h.needsConfirmation && idx === s.historial.length - 1, pendientes: s.pendientes }))
     } catch {}
+    finally { enviando = false; ocupado(false) }
   }
 
   $("form").addEventListener("submit", (e) => { e.preventDefault(); enviarMensaje(entrada.value) })
