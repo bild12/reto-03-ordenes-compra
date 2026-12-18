@@ -1,6 +1,7 @@
 // Bitácoras: out/control.csv (auditoría, una fila por intento de creación) y out/log.jsonl (herramientas).
 import { appendFile, mkdir, stat } from "node:fs/promises"
 import { join } from "node:path"
+import { claveArchivo, enSeriePorClave } from "../concurrencia.ts"
 
 export type ResultadoControl = "creada" | "idempotente" | "bloqueada" | "pendiente_confirmacion" | "rechazada_integridad" | "error"
 
@@ -30,8 +31,6 @@ async function existe(ruta: string): Promise<boolean> {
 
 export async function registrarControl(directorio: string, fila: FilaControl): Promise<void> {
   const ruta = join(directorio, "out", "control.csv")
-  await mkdir(join(directorio, "out"), { recursive: true })
-  if (!(await existe(ruta))) await appendFile(ruta, ENCABEZADO, "utf8")
   const linea = [
     fila.solicitud_id,
     fila.resultado,
@@ -41,7 +40,13 @@ export async function registrarControl(directorio: string, fila: FilaControl): P
     fila.confirmaciones.join(";"),
     new Date().toISOString(),
   ].map(csv).join(",")
-  await appendFile(ruta, `${linea}\n`, "utf8")
+  // "¿existe? → escribir encabezado → agregar fila" en serie por archivo: dos primeros registros
+  // simultáneos no duplican el encabezado ni dejan una fila antes de él.
+  await enSeriePorClave(claveArchivo(ruta), async () => {
+    await mkdir(join(directorio, "out"), { recursive: true })
+    if (!(await existe(ruta))) await appendFile(ruta, ENCABEZADO, "utf8")
+    await appendFile(ruta, `${linea}\n`, "utf8")
+  })
 }
 
 export type EntradaLog = { sessionId: string; herramienta: string; argumentos: Record<string, unknown>; ok: boolean; resumen: string }

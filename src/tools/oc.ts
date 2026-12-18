@@ -2,6 +2,7 @@
 // Regla de diseño: las herramientas son la única fuente de valores. Siempre releen la fuente
 // por `caso`; lo que envía el modelo (paquete, derivados, payload) solo se acepta si coincide.
 import { z } from "zod/v4"
+import { enSeriePorClave } from "../concurrencia.ts"
 import { validarPaquete, type ResultadoValidacion } from "../dominio/controles.ts"
 import { registrarControl, type ResultadoControl } from "../dominio/bitacoras.ts"
 import { generarEvidencia } from "../dominio/evidencia.ts"
@@ -146,82 +147,86 @@ export const crear = {
   async execute(args: { caso: string; payload?: unknown; confirmado?: boolean }, ctx: Contexto): Promise<string> {
     return seguro(async () => {
       const { paquete, validacion } = await cargarTodo(ctx, args.caso)
-      const sap = fabricaSap(ctx.directory)
-      const id = paquete.solicitud.solicitud_id
-      const base = {
-        solicitud_id: id,
-        retroactiva: validacion.retroactiva,
-        bloqueos: validacion.bloqueos.map((b) => b.codigo),
-        confirmaciones: validacion.confirmaciones.map((c) => c.codigo),
-      }
-      const registrar = (resultado: ResultadoControl, numero_oc = ""): Promise<void> =>
-        registrarControl(ctx.directory, { ...base, resultado, numero_oc })
-
-      // 1. Idempotencia: si ya existe una OC para la solicitud, se devuelve la misma.
-      const existente = await sap.buscarOrdenPorReferencia(id)
-      if (existente) {
-        await registrar("idempotente", existente.numero_oc)
-        const fecha = "fecha" in existente && typeof existente.fecha === "string" ? existente.fecha : null
-        return { ok: true, data: { numero_oc: existente.numero_oc, fecha, idempotente: true, mensaje: "la OC ya existía; no se creó una segunda" } }
-      }
-      // 2. Bloqueos: nunca se crea.
-      if (!validacion.apta) {
-        await registrar("bloqueada")
-        const motivos = validacion.bloqueos.map((b) => `${b.codigo}: ${b.detalle} Acción: ${b.accion_sugerida}`).join(" | ")
-        return { ok: false, error: `bloqueado, no se crea la OC. ${motivos}` }
-      }
-      // 3. Confirmaciones: solo con confirmado = true.
-      const confirmadoPorUsuario = args.confirmado === true && (ctx.confirmados ?? []).includes(args.caso)
-      if (validacion.confirmaciones.length > 0 && !confirmadoPorUsuario) {
-        await registrar("pendiente_confirmacion")
-        const pendientes = validacion.confirmaciones.map((c) => `${c.codigo}: ${c.detalle}`).join(" | ")
-        const motivo = args.confirmado === true ? " (se recibió confirmado=true, pero el host no registró la confirmación del usuario para este caso)" : ""
-        return { ok: false, error: `requiere confirmación explícita${motivo}: ${pendientes}` }
-      }
-      // 4. Verificación previa contra el sistema de registro: el proveedor debe seguir activo en SAP
-      //    (el maestro local puede estar desactualizado; en producción esta consulta va a SAP real).
-      const nitProveedor = validacion.derivados.proveedor?.nit
-      const enSap = nitProveedor ? await sap.consultarProveedor(nitProveedor) : null
-      if (!enSap || !enSap.activo) {
-        await registrar("bloqueada")
-        return { ok: false, error: `bloqueado, no se crea la OC. RC1: el proveedor no está activo en SAP al momento de crear. Acción: verificar el maestro con Compras.` }
-      }
-      // 5. Integridad: el payload se reconstruye desde la fuente; el del modelo solo se acepta si coincide.
-      const cruda = await leerAprobacionCruda(ctx.directory, args.caso)
-      if (!cruda) return { ok: false, error: "no hay correo de aprobación" }
-      const construido = construirOrden(paquete, validacion, cruda)
-      if ("error" in construido) {
-        await registrar("error")
-        return { ok: false, error: construido.error }
-      }
-      if (args.payload !== undefined) {
-        const enviado = OrdenCompraEsquema.safeParse(args.payload)
-        if (!enviado.success || huellaCritica(enviado.data) !== huellaCritica(construido.orden)) {
-          await registrar("rechazada_integridad")
-          return { ok: false, error: "el payload enviado no coincide con la fuente (montos, proveedor o imputación); vuelva a llamar sin payload o con el de oc_construir_payload" }
-        }
-      }
-      const orden = {
-        ...construido.orden,
-        excepciones: construido.orden.excepciones.map((e) => ({ ...e, confirmado_por: `analista (sesión ${ctx.sessionId})` })),
-      }
-      const evidencia = await generarEvidencia(ctx.directory, args.caso, id, cruda)
-      await guardarTrazabilidad(ctx.directory, args.caso, construido.trazabilidad)
-      const creada = await sap.crearOrden(orden)
-      await registrar("creada", creada.numero_oc)
-      return {
-        ok: true,
-        data: {
-          numero_oc: creada.numero_oc,
-          fecha: creada.fecha,
-          idempotente: false,
+      // Sección crítica por solicitud: dos sesiones que crean la misma OC a la vez se serializan; la
+      // segunda ve la OC de la primera en el paso 1 (idempotente). Cubre cualquier SapAdapter del proceso.
+      return enSeriePorClave(`oc_crear:${paquete.solicitud.solicitud_id}`, async (): Promise<Resultado> => {
+        const sap = fabricaSap(ctx.directory)
+        const id = paquete.solicitud.solicitud_id
+        const base = {
+          solicitud_id: id,
           retroactiva: validacion.retroactiva,
-          valor_total: formatearMonto(paquete.solicitud.valor_total),
-          evidencia: evidencia.ruta_txt,
-          evidencia_pdf: evidencia.ruta_pdf,
-          excepciones_confirmadas: orden.excepciones.map((e) => e.codigo),
-        },
-      }
+          bloqueos: validacion.bloqueos.map((b) => b.codigo),
+          confirmaciones: validacion.confirmaciones.map((c) => c.codigo),
+        }
+        const registrar = (resultado: ResultadoControl, numero_oc = ""): Promise<void> =>
+          registrarControl(ctx.directory, { ...base, resultado, numero_oc })
+
+        // 1. Idempotencia: si ya existe una OC para la solicitud, se devuelve la misma.
+        const existente = await sap.buscarOrdenPorReferencia(id)
+        if (existente) {
+          await registrar("idempotente", existente.numero_oc)
+          const fecha = "fecha" in existente && typeof existente.fecha === "string" ? existente.fecha : null
+          return { ok: true, data: { numero_oc: existente.numero_oc, fecha, idempotente: true, mensaje: "la OC ya existía; no se creó una segunda" } }
+        }
+        // 2. Bloqueos: nunca se crea.
+        if (!validacion.apta) {
+          await registrar("bloqueada")
+          const motivos = validacion.bloqueos.map((b) => `${b.codigo}: ${b.detalle} Acción: ${b.accion_sugerida}`).join(" | ")
+          return { ok: false, error: `bloqueado, no se crea la OC. ${motivos}` }
+        }
+        // 3. Confirmaciones: solo con confirmado = true.
+        const confirmadoPorUsuario = args.confirmado === true && (ctx.confirmados ?? []).includes(args.caso)
+        if (validacion.confirmaciones.length > 0 && !confirmadoPorUsuario) {
+          await registrar("pendiente_confirmacion")
+          const pendientes = validacion.confirmaciones.map((c) => `${c.codigo}: ${c.detalle}`).join(" | ")
+          const motivo = args.confirmado === true ? " (se recibió confirmado=true, pero el host no registró la confirmación del usuario para este caso)" : ""
+          return { ok: false, error: `requiere confirmación explícita${motivo}: ${pendientes}` }
+        }
+        // 4. Verificación previa contra el sistema de registro: el proveedor debe seguir activo en SAP
+        //    (el maestro local puede estar desactualizado; en producción esta consulta va a SAP real).
+        const nitProveedor = validacion.derivados.proveedor?.nit
+        const enSap = nitProveedor ? await sap.consultarProveedor(nitProveedor) : null
+        if (!enSap || !enSap.activo) {
+          await registrar("bloqueada")
+          return { ok: false, error: `bloqueado, no se crea la OC. RC1: el proveedor no está activo en SAP al momento de crear. Acción: verificar el maestro con Compras.` }
+        }
+        // 5. Integridad: el payload se reconstruye desde la fuente; el del modelo solo se acepta si coincide.
+        const cruda = await leerAprobacionCruda(ctx.directory, args.caso)
+        if (!cruda) return { ok: false, error: "no hay correo de aprobación" }
+        const construido = construirOrden(paquete, validacion, cruda)
+        if ("error" in construido) {
+          await registrar("error")
+          return { ok: false, error: construido.error }
+        }
+        if (args.payload !== undefined) {
+          const enviado = OrdenCompraEsquema.safeParse(args.payload)
+          if (!enviado.success || huellaCritica(enviado.data) !== huellaCritica(construido.orden)) {
+            await registrar("rechazada_integridad")
+            return { ok: false, error: "el payload enviado no coincide con la fuente (montos, proveedor o imputación); vuelva a llamar sin payload o con el de oc_construir_payload" }
+          }
+        }
+        const orden = {
+          ...construido.orden,
+          excepciones: construido.orden.excepciones.map((e) => ({ ...e, confirmado_por: `analista (sesión ${ctx.sessionId})` })),
+        }
+        const evidencia = await generarEvidencia(ctx.directory, args.caso, id, cruda)
+        await guardarTrazabilidad(ctx.directory, args.caso, construido.trazabilidad)
+        const creada = await sap.crearOrden(orden)
+        await registrar("creada", creada.numero_oc)
+        return {
+          ok: true,
+          data: {
+            numero_oc: creada.numero_oc,
+            fecha: creada.fecha,
+            idempotente: false,
+            retroactiva: validacion.retroactiva,
+            valor_total: formatearMonto(paquete.solicitud.valor_total),
+            evidencia: evidencia.ruta_txt,
+            evidencia_pdf: evidencia.ruta_pdf,
+            excepciones_confirmadas: orden.excepciones.map((e) => e.codigo),
+          },
+        }
+      })
     })
   },
 }

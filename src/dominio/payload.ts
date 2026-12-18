@@ -1,7 +1,8 @@
 // Construcción del payload de la OC (sección 7.4) con trazabilidad campo a campo.
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod/v4"
+import { escribirEnSerie } from "../concurrencia.ts"
 import { PARAMETROS, type ResultadoValidacion } from "./controles.ts"
 import { contenidoEvidencia, sha256 } from "./evidencia.ts"
 import type { AprobacionCruda, Paquete } from "./fuentes.ts"
@@ -117,7 +118,7 @@ export function construirOrden(
 export async function guardarTrazabilidad(directorio: string, caso: string, trazabilidad: Trazabilidad): Promise<string> {
   const ruta = join("out", caso, "trazabilidad.json")
   await mkdir(join(directorio, "out", caso), { recursive: true })
-  await writeFile(join(directorio, ruta), `${JSON.stringify(trazabilidad, null, 2)}\n`, "utf8")
+  await escribirEnSerie(join(directorio, ruta), `${JSON.stringify(trazabilidad, null, 2)}\n`)
   return ruta
 }
 

@@ -1,8 +1,9 @@
 // Evidencia de aprobación: el correo del líder convertido en documento auditable con huella sha256.
 import { createHash } from "node:crypto"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { PDFDocument, StandardFonts } from "pdf-lib"
+import { escribirEnSerie } from "../concurrencia.ts"
 import type { AprobacionCruda } from "./fuentes.ts"
 
 /** Contenido canónico. El sha256 se calcula sobre este texto exacto, sin la línea del hash. */
@@ -49,7 +50,8 @@ async function escribirPdf(ruta: string, contenido: string, hash: string): Promi
       y -= 15
     }
   }
-  await writeFile(ruta, await pdf.save())
+  // El PDF lleva fecha de creación: dos escrituras simultáneas difieren en bytes y no deben mezclarse.
+  await escribirEnSerie(ruta, await pdf.save())
 }
 
 export type Evidencia = { ruta_txt: string; ruta_pdf: string; sha256: string }
@@ -61,7 +63,7 @@ export async function generarEvidencia(directorio: string, caso: string, solicit
   const hash = sha256(contenido)
   const rutaTxt = join("out", caso, "aprobacion.txt")
   const rutaPdf = join("out", caso, "aprobacion.pdf")
-  await writeFile(join(directorio, rutaTxt), `${contenido}---\nsha256: ${hash}\n`, "utf8")
+  await escribirEnSerie(join(directorio, rutaTxt), `${contenido}---\nsha256: ${hash}\n`)
   await escribirPdf(join(directorio, rutaPdf), contenido, hash)
   return { ruta_txt: rutaTxt, ruta_pdf: rutaPdf, sha256: hash }
 }

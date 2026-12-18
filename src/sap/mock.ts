@@ -25,11 +25,19 @@ export class SapMock implements SapAdapter {
   }
 
   private async leer(): Promise<Registro[]> {
+    let texto: string
     try {
-      const texto = await readFile(this.archivo, "utf8")
+      texto = await readFile(this.archivo, "utf8")
+    } catch (error) {
+      if ((error as { code?: string }).code === "ENOENT") return []
+      throw error
+    }
+    // Un registro dañado (p. ej. una línea parcial por dos procesos escribiendo) NO se trata como vacío:
+    // eso reiniciaría la numeración en 4500000001 y rompería la idempotencia. Se falla de forma segura.
+    try {
       return texto.split("\n").filter(Boolean).map((linea) => JSON.parse(linea) as Registro)
     } catch {
-      return []
+      throw new Error("el registro de OCs (out/sap/ordenes.jsonl) está dañado: no se consulta ni se crea ninguna OC hasta revisarlo")
     }
   }
 
