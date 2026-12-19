@@ -39,6 +39,9 @@ export function promptSistema(directorio: string): string {
 
 const NEGACION = /\b(no|todavia|aun|espera|esperemos|cancela|cancelar|detente|alto|pero|excepto|menos)\b/
 const AFIRMACION = /^(si|confirmo|confirmado|procede|adelante|apruebo|autorizo|dale)\b|\bconfirmo\b|\b(crea|crear|creala|crealas)\b/
+// Pide información o un ejemplo, no autoriza: "Sí, explícame las excepciones", "crear ejemplo de correo".
+// La palabra de afirmación ("sí", "dale", "crear") aparece, pero la intención es otra: no se confirma nada.
+const INFORMATIVA = /\b(explic\w*|ejemplo|muestr\w*|detall\w*|resum\w*|cuent\w*|dime|dame|ayud\w*|por que|cual\w*|cuando|donde|quien|redact\w*|borrador|simul\w*|prueba)\b/
 const TODOS = /\b(todas|todos|ambas|ambos|(las|los) (dos|tres|cuatro|cinco|seis))\b/
 
 function normalizar(texto: string): string {
@@ -51,7 +54,7 @@ function normalizar(texto: string): string {
  *  El front evita la ambigüedad enviando la confirmación estructurada por caso (`confirmar`). */
 export function casosConfirmados(texto: string, pendientes: readonly string[]): string[] {
   const t = normalizar(texto)
-  if (pendientes.length === 0 || t.includes("?") || NEGACION.test(t) || !AFIRMACION.test(t)) return []
+  if (pendientes.length === 0 || t.includes("?") || NEGACION.test(t) || INFORMATIVA.test(t) || !AFIRMACION.test(t)) return []
   const mencionados = [...t.matchAll(/\bsol-(?:\d{4}-)?(\d{3})\b/g)].map((m) => `sol-${m[1] ?? ""}`)
   if (mencionados.length > 0) return pendientes.filter((p) => mencionados.includes(p))
   if (pendientes.length === 1 || TODOS.test(t)) return [...pendientes]
@@ -127,6 +130,11 @@ export async function ejecutarTurno(
     try {
       respuesta = await llm.enviar([sistema, ...sesion.mensajes], herramientas, opciones.senal)
     } catch (error) {
+      // Una llamada que falla o se aborta pudo haber consumido cuota del proveedor sin devolver el uso real.
+      // Se descuenta una estimación de su entrada (~4 caracteres por token) para que enviar-y-cortar en bucle
+      // no sea una forma de gastar sin que el tope diario lo vea.
+      const estimado = Math.ceil((sistema.texto.length + JSON.stringify(sesion.mensajes).length) / 4)
+      await opciones.presupuesto?.sumar(estimado).catch(() => undefined)
       const mensaje = error instanceof ErrorProveedor ? error.message : "Ocurrió un error inesperado con el modelo."
       return cerrar(`⚠️ ${mensaje} La sesión sigue activa: puedes repetir tu mensaje.`)
     }
