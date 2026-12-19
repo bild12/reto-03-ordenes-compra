@@ -1,7 +1,7 @@
 // Sesiones en memoria con respaldo en archivo (out/sesiones/<id>.json). Sin base de datos.
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { claveArchivo, enSeriePorClave } from "../concurrencia.ts"
+import { claveArchivo, enSeriePorClave, escribirAtomico, esNoExiste } from "../concurrencia.ts"
 import type { Mensaje } from "../llm/adapter.ts"
 import type { LlamadaVisible } from "./ciclo.ts"
 
@@ -25,6 +25,10 @@ export type Sesion = {
 
 export const PATRON_SESION = /^[A-Za-z0-9_-]{6,64}$/
 
+/** La sesión existe en disco pero no se pudo leer o está dañada. NO se confunde con "sesión nueva":
+ *  empezar de cero y guardar encima destruiría el historial, los pendientes de confirmación y el conteo de tokens. */
+export class ErrorAlmacenamiento extends Error {}
+
 export class AlmacenSesiones {
   private readonly sesiones = new Map<string, Sesion>()
   /** Cargas en curso: dos requests simultáneos con el mismo id comparten el mismo objeto Sesion. */
@@ -47,7 +51,12 @@ export class AlmacenSesiones {
     return enSeriePorClave(claveArchivo(ruta), () => readFile(ruta, "utf8"))
   }
 
+  /** Se recorre el Map como mucho una vez por intervalo: no en cada petición (O(n) por request). */
+  private ultimaPurga = Number.NEGATIVE_INFINITY
+
   private expulsarInactivas(): void {
+    if (this.ahora() - this.ultimaPurga < Math.min(60_000, this.inactividadMs)) return
+    this.ultimaPurga = this.ahora()
     const limite = this.ahora() - this.inactividadMs
     for (const [id, sesion] of this.sesiones) {
       if (!sesion.ocupada && (this.ultimoUso.get(id) ?? 0) < limite) {
@@ -75,14 +84,29 @@ export class AlmacenSesiones {
     return carga
   }
 
-  private async cargar(id: string): Promise<Sesion> {
-    let sesion: Sesion
+  /** null solo si el archivo no existe (ENOENT); cualquier otro fallo lanza ErrorAlmacenamiento. */
+  private async leerSesion(id: string): Promise<Sesion | null> {
+    let texto: string
     try {
-      const guardada = JSON.parse(await this.leerDisco(id)) as Sesion
-      sesion = { ...guardada, ocupada: false }
-    } catch {
-      sesion = { id, creada: new Date().toISOString(), mensajes: [], historial: [], pendientes: [], tokens: 0, ocupada: false }
+      texto = await this.leerDisco(id)
+    } catch (error) {
+      if (esNoExiste(error)) return null
+      throw new ErrorAlmacenamiento(`no se pudo leer la sesión ${id} del disco`)
     }
+    try {
+      const guardada = JSON.parse(texto) as Sesion
+      if (typeof guardada !== "object" || guardada === null || !Array.isArray(guardada.mensajes)) throw new Error("forma inválida")
+      return guardada
+    } catch {
+      throw new ErrorAlmacenamiento(`la sesión ${id} está dañada en disco; abre una sesión nueva`)
+    }
+  }
+
+  private async cargar(id: string): Promise<Sesion> {
+    const guardada = await this.leerSesion(id)
+    const sesion: Sesion = guardada
+      ? { ...guardada, ocupada: false }
+      : { id, creada: new Date().toISOString(), mensajes: [], historial: [], pendientes: [], tokens: 0, ocupada: false }
     this.sesiones.set(id, sesion)
     this.ultimoUso.set(id, this.ahora())
     return sesion
@@ -90,11 +114,7 @@ export class AlmacenSesiones {
 
   async existe(id: string): Promise<Sesion | null> {
     if (this.sesiones.has(id)) return this.sesiones.get(id) ?? null
-    try {
-      return JSON.parse(await this.leerDisco(id)) as Sesion
-    } catch {
-      return null
-    }
+    return this.leerSesion(id)
   }
 
   async guardar(sesion: Sesion): Promise<void> {
@@ -105,7 +125,7 @@ export class AlmacenSesiones {
     const contenido = JSON.stringify({ ...sesion, ocupada: false })
     await enSeriePorClave(claveArchivo(ruta), async () => {
       await mkdir(join(this.directorio, "out", "sesiones"), { recursive: true })
-      await writeFile(ruta, contenido, "utf8")
+      await escribirAtomico(ruta, contenido)
     })
   }
 }

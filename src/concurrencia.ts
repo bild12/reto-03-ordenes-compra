@@ -3,7 +3,7 @@
 // clave corren en orden de llegada; claves distintas corren en paralelo. No es reentrante: una tarea no
 // debe pedir su propia clave. Orden de adquisición en el proyecto: oc_crear → archivo → cola del SAP mock.
 // Alcance: un solo proceso. Con varias instancias, la garantía debe vivir en un almacén compartido.
-import { writeFile } from "node:fs/promises"
+import { rename, rm, writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
 
 const colas = new Map<string, Promise<void>>()
@@ -18,6 +18,11 @@ export function enSeriePorClave<T>(clave: string, tarea: () => Promise<T>): Prom
     if (colas.get(clave) === cola) colas.delete(clave)
   })
   return resultado
+}
+
+/** Diagnóstico: claves con tareas pendientes o en curso. Vuelve a 0 cuando todo termina (el mapa no crece). */
+export function clavesActivas(): number {
+  return colas.size
 }
 
 /** Semáforo no bloqueante: acota los turnos simultáneos de todo el servidor. `entrar` evalúa y reserva
@@ -45,7 +50,36 @@ export function claveArchivo(ruta: string): string {
   return `archivo:${resolve(ruta)}`
 }
 
-/** writeFile serializado por ruta: dos escrituras del mismo archivo no se intercalan y queda la última pedida. */
+/** Escritura atómica: se escribe un temporal en el mismo directorio y se renombra sobre el destino. Un corte
+ *  (o un lector concurrente de otro proceso) ve el archivo anterior completo o el nuevo completo, nunca uno
+ *  truncado. Debe llamarse dentro de la cola de su archivo (enSeriePorClave(claveArchivo(ruta), ...)). */
+export async function escribirAtomico(ruta: string, contenido: string | Uint8Array): Promise<void> {
+  const temporal = `${ruta}.${process.pid}.tmp`
+  try {
+    await writeFile(temporal, contenido)
+    // En Windows el rename puede fallar un instante si un antivirus o el indexador tienen el destino abierto.
+    for (let intento = 1; ; intento++) {
+      try {
+        await rename(temporal, ruta)
+        return
+      } catch (error) {
+        const codigo = (error as { code?: string }).code
+        if (intento >= 5 || (codigo !== "EPERM" && codigo !== "EBUSY" && codigo !== "EACCES")) throw error
+        await new Promise((r) => setTimeout(r, 20 * intento))
+      }
+    }
+  } catch (error) {
+    await rm(temporal, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+/** Escritura atómica serializada por ruta: dos escrituras del mismo archivo no se intercalan y queda la última pedida. */
 export function escribirEnSerie(ruta: string, contenido: string | Uint8Array): Promise<void> {
-  return enSeriePorClave(claveArchivo(ruta), () => writeFile(ruta, contenido))
+  return enSeriePorClave(claveArchivo(ruta), () => escribirAtomico(ruta, contenido))
+}
+
+/** ENOENT = el archivo no existe (caso normal); cualquier otro error es un fallo real que no debe confundirse con "vacío". */
+export function esNoExiste(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === "ENOENT"
 }
