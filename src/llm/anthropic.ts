@@ -63,6 +63,8 @@ export class ProveedorAnthropic implements ProveedorLLM {
       // Antes que APIError: APIUserAbortError hereda de ella.
       if (error instanceof Anthropic.APIUserAbortError) throw new ErrorProveedor("La llamada al modelo se canceló porque el cliente se desconectó.")
       if (error instanceof Anthropic.APIConnectionTimeoutError) throw new ErrorProveedor("El modelo no respondió a tiempo. Intenta de nuevo en unos segundos.")
+      // Red caída, DNS o conexión rechazada: es APIConnectionError (hereda de APIError pero sin código HTTP).
+      if (error instanceof Anthropic.APIConnectionError) throw new ErrorProveedor("No fue posible conectar con el proveedor del modelo. Revisa la red e intenta de nuevo.")
       if (error instanceof Anthropic.AuthenticationError) throw new ErrorProveedor("La clave del proveedor no es válida. Revisa la configuración del servidor.")
       if (error instanceof Anthropic.RateLimitError) throw new ErrorProveedor("El proveedor del modelo limitó las solicitudes. Espera un momento y reintenta.")
       if (error instanceof Anthropic.APIError) throw new ErrorProveedor(`El proveedor del modelo devolvió un error (${String(error.status ?? "sin código")}).`)
