@@ -143,6 +143,7 @@
     const d = document.createElement("div"); d.className = "msg user"
     d.innerHTML = '<div class="bubble">' + escapar(texto).replace(/\n/g, "<br>") + "</div>"
     chat.appendChild(d); bajar()
+    return d
   }
 
   function agregarBot(r) {
@@ -157,21 +158,27 @@
     html += '<div class="bubble">' + markdown(r.reply) + "</div>"
     d.innerHTML = html
     chat.appendChild(d)
-    if (r.needsConfirmation) {
-      const pendientes = r.pendientes || []
-      const c = document.createElement("div"); c.className = "confirm"
-      const botones = pendientes.map((p) => '<button class="btn" type="button" data-caso="' + escapar(p) + '">Confirmar ' + escapar(p) + "</button>").join("")
-      c.innerHTML = "<div><strong>⏸️ El agente espera tu confirmación</strong><br><span>Pendiente: " + escapar(pendientes.join(", ")) + ". Nada se crea sin tu confirmación explícita, caso por caso.</span></div>" +
-        '<div class="acciones">' + botones + '<button class="btn sec" type="button" data-no="1">No crear</button></div>'
-      c.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
-        if (enviando) return
-        c.remove()
-        if (b.dataset.caso) enviarMensaje("Confirmo " + b.dataset.caso + ", créala.", [b.dataset.caso])
-        else enviarMensaje("No, todavía no la crees.")
-      }))
-      chat.appendChild(c)
-    }
+    if (r.needsConfirmation) agregarPanelConfirmacion(r.pendientes || [])
     bajar()
+  }
+
+  // Último panel de confirmación mostrado: si el envío falla (409/429/503/red) se vuelve a mostrar tal cual,
+  // porque el servidor conserva los casos pendientes y el usuario no debe perder los botones.
+  let pendientesVisibles = []
+
+  function agregarPanelConfirmacion(pendientes) {
+    pendientesVisibles = pendientes
+    const c = document.createElement("div"); c.className = "confirm"
+    const botones = pendientes.map((p) => '<button class="btn" type="button" data-caso="' + escapar(p) + '">Confirmar ' + escapar(p) + "</button>").join("")
+    c.innerHTML = "<div><strong>⏸️ El agente espera tu confirmación</strong><br><span>Pendiente: " + escapar(pendientes.join(", ")) + ". Nada se crea sin tu confirmación explícita, caso por caso.</span></div>" +
+      '<div class="acciones">' + botones + '<button class="btn sec" type="button" data-no="1">No crear</button></div>'
+    c.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+      if (enviando) return
+      c.remove()
+      if (b.dataset.caso) enviarMensaje("Confirmo " + b.dataset.caso + ", créala.", [b.dataset.caso])
+      else enviarMensaje("No, todavía no la crees.")
+    }))
+    chat.appendChild(c)
   }
 
   function agregarError(texto) {
@@ -191,16 +198,27 @@
     texto = (texto || "").trim(); if (!texto || enviando) return
     enviando = true
     $("sugerencias")?.remove()
+    const habiaPanel = document.querySelector(".confirm") !== null
     document.querySelectorAll(".confirm").forEach((c) => c.remove())
-    agregarUsuario(texto); entrada.value = ""; ocupado(true)
+    const burbuja = agregarUsuario(texto); entrada.value = ""; ocupado(true)
+    // Si el mensaje no llegó a procesarse (red, 400/401/409/429/503, respuesta no JSON) se devuelve al cuadro de texto
+    // y se retira la burbuja: el usuario puede corregir/reintentar sin reescribir, y no queda un "mensaje fantasma".
+    let fallo = false
     try {
       const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json", "x-access-key": claveAcceso }, body: JSON.stringify(confirmar ? { sessionId, message: texto, confirmar } : { sessionId, message: texto }) })
-      const r = await res.json()
-      if (res.status === 401) { pedirClave(); agregarError("Este link requiere clave de acceso. Ingrésala y repite el mensaje."); return }
-      if (!r.ok) { agregarError(r.error || "Error desconocido"); return }
+      const r = await res.json().catch(() => null)
+      if (res.status === 401) { fallo = true; pedirClave(); agregarError("Este link requiere clave de acceso. Ingrésala y repite el mensaje."); return }
+      if (!r) { fallo = true; agregarError("El servidor respondió algo inesperado (HTTP " + res.status + "). Reintenta en unos segundos."); return }
+      if (!r.ok) { fallo = true; agregarError(r.error || "Error desconocido"); return }
       agregarBot(r)
-    } catch { agregarError("No hay conexión con el servidor. Revisa que esté activo y reintenta.") }
-    finally { enviando = false; ocupado(false); entrada.focus() }
+    } catch { fallo = true; agregarError("No hay conexión con el servidor. Revisa que esté activo y reintenta.") }
+    finally {
+      if (fallo) {
+        burbuja.remove(); entrada.value = texto
+        if (habiaPanel && !document.querySelector(".confirm")) agregarPanelConfirmacion(pendientesVisibles)
+      }
+      enviando = false; ocupado(false); entrada.focus()
+    }
   }
 
   function pedirClave() { const k = prompt("Clave de acceso del link (ver README):", ""); if (k !== null) { claveAcceso = k.trim(); almacen.set("oc-access-key", claveAcceso) } }
@@ -229,8 +247,9 @@
   fetch("/api/health").then((r) => r.json()).then((h) => {
     $("modelo").textContent = h.ok ? h.provider + " · " + h.model : "modelo no configurado"
     if (h.requiere_clave_acceso && !claveAcceso) pedirClave()
-    cargarHistorial()
   }).catch(() => { $("modelo").textContent = "sin conexión" })
+    // El historial no depende de /api/health: si el health falla (o responde algo no JSON) igual se recupera la sesión.
+    .finally(() => cargarHistorial())
 </script>
 </body>
 </html>
