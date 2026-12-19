@@ -1,8 +1,9 @@
 // Tope global diario de tokens, persistido en out/consumo-diario.json: un reinicio del servidor
 // (o de la instancia en el hosting) no vuelve el contador a cero.
 import { readFileSync } from "node:fs"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
+import { claveArchivo, enSeriePorClave, escribirAtomico, esNoExiste } from "../concurrencia.ts"
 
 type Estado = { dia: string; tokens: number }
 
@@ -16,13 +17,27 @@ export class ConsumoDiario {
   }
 
   private leer(): Estado {
+    let texto: string
     try {
-      const guardado = JSON.parse(readFileSync(this.archivo, "utf8")) as Partial<Estado>
-      if (typeof guardado.dia === "string" && typeof guardado.tokens === "number") return { dia: guardado.dia, tokens: guardado.tokens }
-    } catch {
-      // Sin archivo o archivo dañado: se empieza en cero.
+      texto = readFileSync(this.archivo, "utf8")
+    } catch (error) {
+      if (esNoExiste(error)) return { dia: this.hoy(), tokens: 0 }
+      return this.cerrado("no se pudo leer")
     }
-    return { dia: this.hoy(), tokens: 0 }
+    try {
+      const guardado = JSON.parse(texto) as Partial<Estado>
+      if (typeof guardado.dia === "string" && typeof guardado.tokens === "number" && Number.isFinite(guardado.tokens)) return { dia: guardado.dia, tokens: guardado.tokens }
+    } catch {
+      // cae al cierre seguro de abajo
+    }
+    return this.cerrado("está dañado")
+  }
+
+  /** Falla cerrado: un contador ilegible NO se toma como "0 gastado" (eso reabriría el tope y el gasto).
+   *  Se considera el tope del día agotado hasta que el día cambie o se corrija/borre el archivo. */
+  private cerrado(motivo: string): Estado {
+    console.warn(`⚠️ ${this.archivo} ${motivo}: se asume el tope diario agotado hasta que cambie el día o se corrija el archivo.`)
+    return { dia: this.hoy(), tokens: this.tope }
   }
 
   private vigente(): Estado {
@@ -35,9 +50,13 @@ export class ConsumoDiario {
   }
 
   async sumar(tokens: number): Promise<void> {
+    // La suma en memoria es síncrona (atómica en el event loop). La escritura se serializa y serializa
+    // el estado vigente al momento de escribir: dos sumas simultáneas nunca dejan en disco el valor menor.
     this.vigente().tokens += tokens
-    await mkdir(join(this.archivo, ".."), { recursive: true })
-    await writeFile(this.archivo, JSON.stringify(this.estado), "utf8")
+    await enSeriePorClave(claveArchivo(this.archivo), async () => {
+      await mkdir(join(this.archivo, ".."), { recursive: true })
+      await escribirAtomico(this.archivo, JSON.stringify(this.estado))
+    })
   }
 
   get tokens(): number {

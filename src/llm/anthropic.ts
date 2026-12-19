@@ -35,7 +35,7 @@ export class ProveedorAnthropic implements ProveedorLLM {
     return { sistema, conversacion }
   }
 
-  async enviar(mensajes: Mensaje[], herramientas: DefinicionHerramienta[]): Promise<RespuestaModelo> {
+  async enviar(mensajes: Mensaje[], herramientas: DefinicionHerramienta[], senal?: AbortSignal): Promise<RespuestaModelo> {
     const { sistema, conversacion } = this.convertir(mensajes)
     try {
       const respuesta = await this.cliente.messages.create({
@@ -51,7 +51,7 @@ export class ProveedorAnthropic implements ProveedorLLM {
           input_schema: { ...h.esquema, type: "object" as const },
           ...(i === herramientas.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {}),
         })),
-      })
+      }, senal ? { signal: senal } : undefined)
       const texto = respuesta.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim()
       const llamadas = respuesta.content.flatMap((b) =>
         b.type === "tool_use" ? [{ id: b.id, nombre: b.name, argumentos: (b.input ?? {}) as Record<string, unknown> }] : [],
@@ -60,7 +60,11 @@ export class ProveedorAnthropic implements ProveedorLLM {
       const entrada = u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
       return { texto, llamadas, uso: { entrada, salida: u.output_tokens, cache_leido: u.cache_read_input_tokens ?? 0 } }
     } catch (error) {
+      // Antes que APIError: APIUserAbortError hereda de ella.
+      if (error instanceof Anthropic.APIUserAbortError) throw new ErrorProveedor("La llamada al modelo se canceló porque el cliente se desconectó.")
       if (error instanceof Anthropic.APIConnectionTimeoutError) throw new ErrorProveedor("El modelo no respondió a tiempo. Intenta de nuevo en unos segundos.")
+      // Red caída, DNS o conexión rechazada: es APIConnectionError (hereda de APIError pero sin código HTTP).
+      if (error instanceof Anthropic.APIConnectionError) throw new ErrorProveedor("No fue posible conectar con el proveedor del modelo. Revisa la red e intenta de nuevo.")
       if (error instanceof Anthropic.AuthenticationError) throw new ErrorProveedor("La clave del proveedor no es válida. Revisa la configuración del servidor.")
       if (error instanceof Anthropic.RateLimitError) throw new ErrorProveedor("El proveedor del modelo limitó las solicitudes. Espera un momento y reintenta.")
       if (error instanceof Anthropic.APIError) throw new ErrorProveedor(`El proveedor del modelo devolvió un error (${String(error.status ?? "sin código")}).`)

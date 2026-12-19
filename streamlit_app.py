@@ -11,6 +11,8 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 BACKEND_PORT = int(os.environ.get("BACKEND_PORT", "3001"))
 BACKEND_URL = f"http://127.0.0.1:{BACKEND_PORT}"
+# Lectura máxima de un turno. Debe cubrir varias llamadas al modelo: si el cliente corta, el servidor cancela el turno.
+TIMEOUT_TURNO_S = int(os.environ.get("TIMEOUT_TURNO_S", "600"))
 
 st.set_page_config(
     page_title="Agente de Órdenes de Compra · SAP",
@@ -58,6 +60,8 @@ def iniciar_backend() -> str:
 
     env = os.environ.copy()
     env["PORT"] = str(BACKEND_PORT)
+    # El motor solo lo consume este proceso de Streamlit: no se expone en otras interfaces de red.
+    env["HOST"] = "127.0.0.1"
     for k in (
         "ANTHROPIC_API_KEY",
         "LLM_PROVIDER",
@@ -65,6 +69,7 @@ def iniciar_backend() -> str:
         "MAX_ITERACIONES_POR_TURNO",
         "MAX_TOKENS_POR_SESION",
         "MAX_TOKENS_POR_DIA",
+        "MAX_TURNOS_SIMULTANEOS",
         "LLM_TIMEOUT_MS",
         "ACCESS_KEY",
     ):
@@ -90,10 +95,42 @@ def iniciar_backend() -> str:
     return BACKEND_URL
 
 
-url_base = iniciar_backend()
+def _backend_vivo() -> bool:
+    try:
+        return requests.get(f"{BACKEND_URL}/api/health", timeout=1.5).status_code == 200
+    except Exception:
+        return False
 
+
+def asegurar_backend() -> str:
+    """`st.cache_resource` solo ejecuta `iniciar_backend` una vez por proceso: si Bun muere después
+    (OOM, reinicio del contenedor...), la app quedaría "sin conexión" para siempre. Se verifica la salud
+    en cada ejecución y, si el motor no responde, se limpia la caché y se relanza."""
+    url = iniciar_backend()
+    if _backend_vivo():
+        return url
+    iniciar_backend.clear()
+    return iniciar_backend()
+
+
+url_base = asegurar_backend()
+
+def _sid_valido(valor: object) -> bool:
+    return isinstance(valor, str) and 8 <= len(valor) <= 64 and all(c.isalnum() or c in "-_" for c in valor)
+
+
+# La sesión vive en la URL (?sid=...): un F5 o una reconexión del websocket de Streamlit crea un
+# st.session_state nuevo, y sin esto se perdería la conversación y los casos pendientes de confirmación.
+_nueva_sesion_en_url = False
 if "session_id" not in st.session_state:
-    st.session_state.session_id = str(uuid.uuid4())
+    _sid_url = st.query_params.get("sid")
+    if _sid_valido(_sid_url):
+        st.session_state.session_id = _sid_url
+    else:
+        st.session_state.session_id = str(uuid.uuid4())
+    _nueva_sesion_en_url = True
+if st.query_params.get("sid") != st.session_state.session_id:
+    st.query_params["sid"] = st.session_state.session_id
 if "mensajes" not in st.session_state:
     st.session_state.mensajes = []
 if "pendientes" not in st.session_state:
@@ -119,6 +156,7 @@ with col2:
         st.caption("🔴 Modelo no configurado")
     if st.button("Nueva sesión", use_container_width=True):
         st.session_state.session_id = str(uuid.uuid4())
+        st.query_params["sid"] = st.session_state.session_id
         st.session_state.mensajes = []
         st.session_state.pendientes = []
         st.session_state.needs_confirmation = False
@@ -133,23 +171,67 @@ if salud.get("requiere_clave_acceso"):
     )
 
 
+def _cabeceras() -> dict:
+    headers = {"content-type": "application/json"}
+    if st.session_state.clave_acceso:
+        headers["x-access-key"] = st.session_state.clave_acceso
+    return headers
+
+
+def sincronizar_desde_servidor() -> bool:
+    """El servidor es la fuente de verdad de la conversación. Tras un timeout, un 409 o una ejecución
+    interrumpida, la copia local puede haber perdido la respuesta (y los pendientes de confirmación):
+    se reconstruye desde GET /api/sessions/:id."""
+    try:
+        res = requests.get(
+            f"{url_base}/api/sessions/{st.session_state.session_id}", headers=_cabeceras(), timeout=10
+        )
+        if res.status_code != 200:
+            return False
+        sesion = res.json()
+    except Exception:
+        return False
+    historial = sesion.get("historial") or []
+    st.session_state.mensajes = [
+        {"rol": h.get("rol"), "texto": h.get("texto", ""), "toolCalls": h.get("toolCalls") or []} for h in historial
+    ]
+    st.session_state.pendientes = sesion.get("pendientes") or []
+    ultimo = historial[-1] if historial else {}
+    st.session_state.needs_confirmation = bool(ultimo.get("rol") == "asistente" and ultimo.get("needsConfirmation"))
+    if ultimo.get("rol") == "usuario":
+        st.session_state.mensajes.append(
+            {"rol": "asistente", "texto": "⏳ El turno anterior sigue en curso en el servidor. Espera unos segundos y vuelve a enviar.", "toolCalls": []}
+        )
+    return True
+
+
 def enviar_turno(texto: str, confirmar: list[str] | None = None) -> None:
     st.session_state.mensajes.append({"rol": "usuario", "texto": texto})
     st.session_state.needs_confirmation = False
     payload: dict = {"sessionId": st.session_state.session_id, "message": texto}
     if confirmar:
         payload["confirmar"] = confirmar
-    headers = {"content-type": "application/json"}
-    if st.session_state.clave_acceso:
-        headers["x-access-key"] = st.session_state.clave_acceso
+    # Marca de turno en curso: si un clic de Streamlit interrumpe esta ejecución antes de guardar la
+    # respuesta, la siguiente ejecución lo detecta y se resincroniza con el servidor.
+    st.session_state.turno_en_curso = True
     with st.spinner("El agente está trabajando…"):
         try:
-            res = requests.post(f"{url_base}/api/chat", json=payload, headers=headers, timeout=90)
+            # Lectura larga: un turno puede encadenar varias llamadas al modelo. Si el cliente corta antes,
+            # el servidor cancela el turno; la UI se resincroniza y muestra lo que alcanzó a hacer.
+            res = requests.post(
+                f"{url_base}/api/chat", json=payload, headers=_cabeceras(), timeout=(5, TIMEOUT_TURNO_S)
+            )
             datos = res.json()
             if not datos.get("ok"):
-                st.session_state.mensajes.append(
-                    {"rol": "asistente", "texto": f"⚠️ {datos.get('error', 'Error desconocido')}", "toolCalls": []}
-                )
+                # 400/401/409/429/503/500...: el servidor no procesó el mensaje (o lo dejó a medias). Se muestra su
+                # error y se reconstruye la conversación desde el servidor, que es la fuente de verdad.
+                error = datos.get("error", "Error desconocido")
+                if res.status_code == 401:
+                    error = "Clave de acceso incorrecta o ausente. Ingrésala arriba y repite el mensaje."
+                sincronizado = sincronizar_desde_servidor()
+                if not sincronizado and st.session_state.mensajes and st.session_state.mensajes[-1].get("rol") == "usuario":
+                    st.session_state.mensajes.pop()  # no se procesó: no dejar un mensaje que el servidor no tiene
+                st.session_state.mensajes.append({"rol": "asistente", "texto": f"⚠️ {error}", "toolCalls": []})
             else:
                 st.session_state.mensajes.append(
                     {
@@ -160,11 +242,30 @@ def enviar_turno(texto: str, confirmar: list[str] | None = None) -> None:
                 )
                 st.session_state.needs_confirmation = bool(datos.get("needsConfirmation"))
                 st.session_state.pendientes = datos.get("pendientes", [])
-        except Exception as exc:
+        except requests.exceptions.ReadTimeout:
+            sincronizar_desde_servidor()
             st.session_state.mensajes.append(
-                {"rol": "asistente", "texto": f"⚠️ Error de conexión con el servidor: {exc}", "toolCalls": []}
+                {"rol": "asistente", "texto": "⚠️ El turno tardó demasiado y se canceló. Arriba está lo que el servidor alcanzó a registrar.", "toolCalls": []}
             )
+        except Exception as exc:
+            # Red caída o respuesta que no es JSON (p. ej. un proxy devolviendo HTML): el turno pudo haberse
+            # procesado igualmente, así que se consulta al servidor en vez de suponer.
+            sincronizar_desde_servidor()
+            st.session_state.mensajes.append(
+                {"rol": "asistente", "texto": f"⚠️ No se pudo completar la petición ({type(exc).__name__}). Revisa que el servidor esté activo y reintenta.", "toolCalls": []}
+            )
+    # Sin `finally` a propósito: la interrupción de Streamlit (BaseException) debe dejar la marca puesta.
+    st.session_state.turno_en_curso = False
 
+
+if _nueva_sesion_en_url and not st.session_state.mensajes:
+    # Recarga de la página o reconexión: se recupera la conversación guardada en el servidor (404 → sesión nueva).
+    sincronizar_desde_servidor()
+
+if st.session_state.get("turno_en_curso"):
+    # La ejecución anterior se interrumpió con una petición en vuelo: la respuesta pudo perderse localmente.
+    st.session_state.turno_en_curso = False
+    sincronizar_desde_servidor()
 
 if not st.session_state.mensajes:
     st.markdown("**Sugerencias rápidas:**")

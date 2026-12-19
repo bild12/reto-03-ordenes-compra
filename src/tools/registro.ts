@@ -65,7 +65,8 @@ function resumir(nombre: string, data: unknown): string {
 
 /** Ejecuta una herramienta por nombre. Nunca lanza: todo error vuelve como { ok: false, error }. */
 export async function ejecutarHerramienta(nombre: string, argumentos: Record<string, unknown>, ctx: Contexto): Promise<ResultadoEjecucion> {
-  const herramienta = HERRAMIENTAS[nombre]
+  // hasOwn: un nombre heredado de Object.prototype (constructor, toString, __proto__) no es una herramienta.
+  const herramienta = Object.hasOwn(HERRAMIENTAS, nombre) ? HERRAMIENTAS[nombre] : undefined
   let salida: string
   if (!herramienta) {
     salida = JSON.stringify({ ok: false, error: `herramienta desconocida: ${nombre}` })

@@ -20,7 +20,15 @@ export type RespuestaTurno = {
   uso: { tokens_turno: number; tokens_sesion: number; entrada: number; salida: number; cache_leido: number }
 }
 
-export type OpcionesCiclo = { directorio: string; maxIteraciones: number; maxTokensSesion: number }
+/** Tope global compartido entre sesiones. Se consulta antes de cada llamada al modelo y se suma tras
+ *  cada respuesta (no al final del turno): turnos simultáneos no pueden pasar todos el control y gastar
+ *  después. El exceso máximo queda acotado a una llamada por turno en curso. */
+export type Presupuesto = { alcanzado(): boolean; sumar(tokens: number): Promise<void> }
+
+/** `senal`: se aborta si el cliente se desconecta. El turno se corta antes de la siguiente llamada al
+ *  modelo (y la llamada en curso se cancela), así no gasta tokens para nadie ni deja la sesión ocupada.
+ *  Una herramienta ya iniciada termina completa: oc_crear nunca queda a medias. */
+export type OpcionesCiclo = { directorio: string; maxIteraciones: number; maxTokensSesion: number; presupuesto?: Presupuesto; senal?: AbortSignal }
 
 /** Comportamiento (agent/prompt.md) + conocimiento (src/knowledge/ordenes-compra.md). */
 export function promptSistema(directorio: string): string {
@@ -31,6 +39,9 @@ export function promptSistema(directorio: string): string {
 
 const NEGACION = /\b(no|todavia|aun|espera|esperemos|cancela|cancelar|detente|alto|pero|excepto|menos)\b/
 const AFIRMACION = /^(si|confirmo|confirmado|procede|adelante|apruebo|autorizo|dale)\b|\bconfirmo\b|\b(crea|crear|creala|crealas)\b/
+// Pide información o un ejemplo, no autoriza: "Sí, explícame las excepciones", "crear ejemplo de correo".
+// La palabra de afirmación ("sí", "dale", "crear") aparece, pero la intención es otra: no se confirma nada.
+const INFORMATIVA = /\b(explic\w*|ejemplo|muestr\w*|detall\w*|resum\w*|cuent\w*|dime|dame|ayud\w*|por que|cual\w*|cuando|donde|quien|redact\w*|borrador|simul\w*|prueba)\b/
 const TODOS = /\b(todas|todos|ambas|ambos|(las|los) (dos|tres|cuatro|cinco|seis))\b/
 
 function normalizar(texto: string): string {
@@ -43,7 +54,7 @@ function normalizar(texto: string): string {
  *  El front evita la ambigüedad enviando la confirmación estructurada por caso (`confirmar`). */
 export function casosConfirmados(texto: string, pendientes: readonly string[]): string[] {
   const t = normalizar(texto)
-  if (pendientes.length === 0 || t.includes("?") || NEGACION.test(t) || !AFIRMACION.test(t)) return []
+  if (pendientes.length === 0 || t.includes("?") || NEGACION.test(t) || INFORMATIVA.test(t) || !AFIRMACION.test(t)) return []
   const mencionados = [...t.matchAll(/\bsol-(?:\d{4}-)?(\d{3})\b/g)].map((m) => `sol-${m[1] ?? ""}`)
   if (mencionados.length > 0) return pendientes.filter((p) => mencionados.includes(p))
   if (pendientes.length === 1 || TODOS.test(t)) return [...pendientes]
@@ -107,13 +118,27 @@ export async function ejecutarTurno(
   const sistema: Mensaje = { rol: "sistema", texto: promptSistema(opciones.directorio) }
 
   for (let iteracion = 1; iteracion <= opciones.maxIteraciones; iteracion++) {
+    if (opciones.senal?.aborted) {
+      const avance = visibles.map((v) => `${v.nombre} → ${v.resumen}`).join("; ")
+      return cerrar(`Turno cancelado: el cliente se desconectó.${avance ? ` Avance hasta ahora: ${avance}.` : ""} Puedes retomarlo con un mensaje nuevo.`)
+    }
+    if (opciones.presupuesto?.alcanzado()) {
+      const avance = visibles.map((v) => `${v.nombre} → ${v.resumen}`).join("; ")
+      return cerrar(`Se alcanzó el tope diario de uso del modelo configurado para este servicio; intenta mañana.${avance ? ` Avance hasta ahora: ${avance}.` : ""}`)
+    }
     let respuesta
     try {
-      respuesta = await llm.enviar([sistema, ...sesion.mensajes], herramientas)
+      respuesta = await llm.enviar([sistema, ...sesion.mensajes], herramientas, opciones.senal)
     } catch (error) {
+      // Una llamada que falla o se aborta pudo haber consumido cuota del proveedor sin devolver el uso real.
+      // Se descuenta una estimación de su entrada (~4 caracteres por token) para que enviar-y-cortar en bucle
+      // no sea una forma de gastar sin que el tope diario lo vea.
+      const estimado = Math.ceil((sistema.texto.length + JSON.stringify(sesion.mensajes).length) / 4)
+      await opciones.presupuesto?.sumar(estimado).catch(() => undefined)
       const mensaje = error instanceof ErrorProveedor ? error.message : "Ocurrió un error inesperado con el modelo."
       return cerrar(`⚠️ ${mensaje} La sesión sigue activa: puedes repetir tu mensaje.`)
     }
+    await opciones.presupuesto?.sumar(respuesta.uso.entrada + respuesta.uso.salida).catch(() => undefined)
     tokensTurno += respuesta.uso.entrada + respuesta.uso.salida
     desglose.entrada += respuesta.uso.entrada
     desglose.salida += respuesta.uso.salida
