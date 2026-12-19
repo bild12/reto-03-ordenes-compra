@@ -43,13 +43,15 @@ En Windows (PowerShell): `Copy-Item .env.example .env` y luego `bun install; bun
 | `MAX_TURNOS_SIMULTANEOS` | No | Turnos en curso a la vez en todo el servidor (10). Si se excede, `/api/chat` responde `503` con `Retry-After`. Acota el exceso posible del tope diario. |
 | `ACCESS_KEY` | No | Si se define, el chat exige esta clave (cabecera `x-access-key`). En el despliegue de demo vale `periferia-reto03-demo` (ver `render.yaml`); en local puede quedar vacía. |
 | `PORT` | No | Puerto HTTP (3000). |
+| `HOST` | No | Interfaz donde escucha el servidor (todas por defecto). El backend que lanza Streamlit usa `127.0.0.1`. |
 
 ## Verificación sin modelo
 
 ```bash
 bun run demo.ts      # 6 casos + idempotencia + confirmación + integridad, verificado contra O1–O4
-bun test             # 65 pruebas: ciclo del agente, confirmación, controles, normalizadores, Excel, consumo, concurrencia, módulo
+bun test             # 670 pruebas: ciclo del agente, confirmación, controles, normalizadores, Excel/PDF, consumo, concurrencia, HTTP (app.ts), proveedor, robustez de persistencia, front web (happy-dom)
 bun run verificar    # tipos + pruebas + demo
+python -m unittest discover -s tests/streamlit   # 13 pruebas del front Streamlit (AppTest); requiere `pip install streamlit requests`
 ```
 
 > **Un solo proceso por carpeta `out/`.** Los candados de concurrencia (creación de OC, sesiones, bitácoras) son de proceso. No corras `demo.ts`/`bun run verificar` con el servidor levantado sobre el mismo directorio: la demo borra `out/`. Varias instancias exigen un almacén compartido con unicidad por `solicitud_id` (ver SOLUCION.md, R5).
@@ -60,7 +62,7 @@ bun run verificar    # tipos + pruebas + demo
 
 | Método | Ruta | Cuerpo / respuesta |
 |---|---|---|
-| `POST` | `/api/chat` | `{ sessionId?, message, confirmar? }` → `{ ok, sessionId, reply, toolCalls[], needsConfirmation, pendientes[], confirmados[], uso }`. `409` si la sesión ya procesa otro mensaje; `503` si se alcanzó `MAX_TURNOS_SIMULTANEOS`; `429` con el tope diario. Si el cliente se desconecta, el turno se cancela. `confirmar` es la confirmación estructurada por caso que envía el botón del front. |
+| `POST` | `/api/chat` | `{ sessionId?, message, confirmar? }` → `{ ok, sessionId, reply, toolCalls[], needsConfirmation, pendientes[], confirmados[], uso }`. `409` si la sesión ya procesa otro mensaje; `503` si se alcanzó `MAX_TURNOS_SIMULTANEOS` o si el archivo de la sesión está dañado (no se sobrescribe); `429` con el tope diario; `413` si el cuerpo supera 64 KB. Si el cliente se desconecta, el turno se cancela. `confirmar` es la confirmación estructurada por caso que envía el botón del front. |
 | `GET` | `/api/sessions/:id` | Historial completo, casos pendientes de confirmación y tokens consumidos |
 | `GET` | `/api/health` | `{ ok, provider, model, requiere_clave_acceso }`, sin exponer claves |
 | `GET` | `/` | Front de chat |
@@ -85,7 +87,7 @@ bun run verificar    # tipos + pruebas + demo
 3. Configura `ANTHROPIC_API_KEY` como variable secreta en el panel: nunca va en el repo. `ACCESS_KEY` ya viene en `render.yaml` con el valor simulado `periferia-reto03-demo`.
 4. Health check: `/api/health`.
 
-El plan gratuito de Render suspende el servicio por inactividad: ábrelo unos minutos antes de la defensa. El `Dockerfile` también sirve en Railway, Fly.io o Azure Container Apps.
+El plan gratuito de Render suspende el servicio por inactividad: ábrelo unos minutos antes de la defensa. Además no tiene disco persistente: `out/` (sesiones, bitácoras y el contador del tope diario) se pierde en cada reinicio o redeploy, así que `MAX_TOKENS_POR_DIA` se reinicia a cero. Para un control de costo firme configura también un límite de gasto mensual en el panel del proveedor del modelo. El `Dockerfile` también sirve en Railway, Fly.io o Azure Container Apps.
 
 ## Estructura
 
