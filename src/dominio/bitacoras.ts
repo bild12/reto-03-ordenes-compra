@@ -17,7 +17,7 @@ export type FilaControl = {
 const ENCABEZADO = "solicitud_id,resultado,numero_oc,retroactiva,bloqueos,confirmaciones,ts\n"
 
 function csv(valor: string): string {
-  return /[",\n;]/.test(valor) ? `"${valor.replace(/"/g, '""')}"` : valor
+  return /[",\r\n;]/.test(valor) ? `"${valor.replace(/"/g, '""')}"` : valor
 }
 
 async function existe(ruta: string): Promise<boolean> {
