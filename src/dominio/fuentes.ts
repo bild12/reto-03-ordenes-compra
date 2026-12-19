@@ -3,6 +3,7 @@
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod/v4"
+import { esNoExiste } from "../concurrencia.ts"
 import { fechaLocal, normalizarNit, parsearMonto, sumarDias } from "./normalizar.ts"
 
 export const RAIZ_FIXTURES = join("fixtures", "reto-03")
@@ -111,11 +112,16 @@ export type Maestros = {
   condicionesPago: z.infer<typeof CondicionEsquema>[]
 }
 
+/** null SOLO si el archivo no existe (ENOENT). Un error de E/S (permisos, bloqueo, disco) NO es "no hay archivo":
+ *  tratarlo así haría desaparecer controles (p. ej. sin factura.txt se omite RC8 y una OC retroactiva se crearía
+ *  sin la confirmación exigida). Esos errores fallan cerrado con un mensaje legible. */
 async function leerTextoOpcional(ruta: string): Promise<string | null> {
   try {
     return await readFile(ruta, "utf8")
-  } catch {
-    return null
+  } catch (error) {
+    if (esNoExiste(error)) return null
+    const archivo = ruta.split(/[\\/]/).pop() ?? ruta
+    throw new Error(`no se pudo leer ${archivo}: reintenta o revisa los permisos del paquete (no se asume que el archivo no exista)`)
   }
 }
 
